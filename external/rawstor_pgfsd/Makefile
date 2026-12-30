@@ -24,3 +24,10 @@ clean:
 	rm -f rawstor-pgfsd rawstor-pgfs-cli
 
 .PHONY: all clean
+
+.PHONY: check-protocol
+check-protocol: rawstor_pgfsd.cpp scripts/flush_fault.cpp
+	@set -e; dir=$$(mktemp -d); trap 'rm -f "$$dir/rawstor-pgfsd"; rmdir "$$dir"' EXIT; \
+	$(CXX) $(CXXFLAGS) -I$(PROTO_INC) $(RAWSTOR_CFLAGS) -o "$$dir/rawstor-pgfsd" $^ \
+	    -Wl,--wrap=rawstor_object_pwrite,--wrap=rawstor_object_flush $(RAWSTOR_LIBS) -lxxhash $(LDFLAGS); \
+	PGFS_DIR="$$dir" PGFS_TEST_FLUSH_FAULT=1 bash scripts/test_protocol.sh
