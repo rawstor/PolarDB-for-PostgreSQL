@@ -9728,8 +9728,9 @@ issue_xlog_fsync(int fd, XLogSegNo segno, TimeLineID tli)
 	/* POLAR: use fsync to make sure data flush to disk */
 	if (polar_enable_shared_storage_mode)
 	{
-		(void) polar_fsync(fd);
-		goto fsync_end;
+		if (polar_fsync(fd) != 0)
+			msg = _("could not fsync file \"%s\": %m");
+		goto check_fsync;
 	}
 
 	switch (wal_sync_method)
@@ -9760,6 +9761,7 @@ issue_xlog_fsync(int fd, XLogSegNo segno, TimeLineID tli)
 			break;
 	}
 
+check_fsync:
 	/* PANIC if failed to fsync */
 	if (msg)
 	{
@@ -9772,8 +9774,6 @@ issue_xlog_fsync(int fd, XLogSegNo segno, TimeLineID tli)
 				(errcode_for_file_access(),
 				 errmsg(msg, xlogfname)));
 	}
-
-fsync_end:
 
 	pgstat_report_wait_end();
 

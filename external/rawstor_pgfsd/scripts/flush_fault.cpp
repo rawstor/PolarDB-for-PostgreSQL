@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <cstdlib>
+#include <unistd.h>
 
 static std::atomic<RawstorObject*> pending{nullptr};
 
@@ -21,6 +23,8 @@ int __wrap_rawstor_object_pwrite(RawstorObject* obj, const void* buf, size_t len
 }
 
 int __wrap_rawstor_object_flush(RawstorObject* obj, int (*cb)(ssize_t, void*), void* arg) noexcept {
+    const char* flag = std::getenv("PGFS_TEST_FAIL_NEXT_FLUSH");
+    if (flag && unlink(flag) == 0) return -EIO;
     auto* expected = obj;
     if (pending.compare_exchange_strong(expected, nullptr)) return -EIO;
     return __real_rawstor_object_flush(obj, cb, arg);

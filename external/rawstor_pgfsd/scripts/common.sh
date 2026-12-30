@@ -73,7 +73,7 @@ start_rawstor_cluster() {
 start_pgfsd() {
     local mds_port="$1" sock="$2" disk="$3" log="$4"
     shift 4
-    "$PGFS/rawstor-pgfsd" --mds "mds://127.0.0.1:${mds_port}" --sock "$sock" \
+    "${PGFSD_BIN:-$PGFS/rawstor-pgfsd}" --mds "mds://127.0.0.1:${mds_port}" --sock "$sock" \
         --disk "$disk" --width 3 "$@" >"$log" 2>&1 &
     LAST_PGFSD_PID=$!
     PGFSD_PIDS+=($LAST_PGFSD_PID)

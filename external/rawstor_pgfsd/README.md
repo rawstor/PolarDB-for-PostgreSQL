@@ -82,6 +82,7 @@ Under `external/rawstor_pgfsd/scripts/` (configure via `RAWSTOR_DIR` and `POLAR_
 
 - `run_e2e.sh` — Primary + RO Replica (`LogIndex`), `pgbench`, MDS 2-object check, `SIGKILL` failover (`pg_ctl promote`), and restart recovery.
 - `test_fencing.sh` — Frozen live-zombie fencing (`SIGSTOP` Primary + `rawstor-pgfsd` -> `promote` Replica -> `SIGCONT` zombie write rejected with `EIO`/`PANIC`).
+- `make check-wal RAWSTOR_DIR=/path/to/librawstor POLAR_PREFIX=/path/to/install` injects a flush failure during a synchronous commit and checks for a WAL sync PANIC.
 - `make check-protocol RAWSTOR_DIR=/path/to/librawstor` runs the protocol suite with a temporary test daemon that injects a flush failure on the writing handle and verifies error propagation and retry across workers and transports.
 - `test_protocol.sh` — Protocol and concurrency regressions (`instance_id` validation, descriptor access modes, SHM fast-write vs `ftruncate`/`O_TRUNC` tail zeroing, post-reclaim `ESTALE`, and RO->RW retained-FD safety).
 - `test_migration_s3.sh` — Zero-downtime logical replication migration from standalone PG 17 to PolarDB-on-RawStor with S3 metadata dogfooding.
