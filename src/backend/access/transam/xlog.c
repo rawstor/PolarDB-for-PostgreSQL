@@ -3610,10 +3610,11 @@ XLogFileInitInternal(XLogSegNo logsegno, TimeLineID logtli,
 #ifdef __linux__
 
 	/*
-	 * POLAR: use FALLOC_FL_NO_HIDE_STALE on PFS to optimize appending writes.
+	 * POLAR: use FALLOC_FL_NO_HIDE_STALE on PFS/RawStor to optimize appending writes.
 	 */
 	if (polar_enable_fallocate_no_hide_stale &&
-		polar_vfs_type(fd) == POLAR_VFS_PFS &&
+		(polar_vfs_type(fd) == POLAR_VFS_PFS ||
+		 polar_vfs_type(fd) == POLAR_VFS_RAWSTOR) &&
 		polar_fallocate(fd, FALLOC_FL_NO_HIDE_STALE, 0, (off_t) wal_segment_size) != 0)
 	{
 		save_errno = errno;

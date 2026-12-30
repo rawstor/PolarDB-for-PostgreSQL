@@ -124,7 +124,9 @@ static const vfs_mgr *const vfs[POLAR_VFS_KIND_SIZE] =
 	/* Pfsd file system interface. */
 	&polar_vfs_pfsd,
 	/* Local file system interface with O_DIRECT flag. */
-	&polar_vfs_dio
+	&polar_vfs_dio,
+	/* RawStor file system interface. */
+	&polar_vfs_rawstor
 };
 
 /*
@@ -140,7 +142,8 @@ static const char polar_vfs_kind[POLAR_VFS_KIND_SIZE][POLAR_VFS_PROTOCOL_MAX_LEN
 {
 	POLAR_VFS_PROTOCOL_LOCAL_BIO, //POLAR_VFS_LOCAL_BIO
 	POLAR_VFS_PROTOCOL_PFS, //POLAR_VFS_PFS
-	POLAR_VFS_PROTOCOL_LOCAL_DIO // POLAR_VFS_LOCAL_DIO
+	POLAR_VFS_PROTOCOL_LOCAL_DIO, // POLAR_VFS_LOCAL_DIO
+	POLAR_VFS_PROTOCOL_RAWSTOR // POLAR_VFS_RAWSTOR
 };
 
 
@@ -293,6 +296,9 @@ vfs_env_destroy(void)
 	if (vfs[POLAR_VFS_PFS]->vfs_env_destroy &&
 		polar_enable_shared_storage_mode == true)
 		vfs[POLAR_VFS_PFS]->vfs_env_destroy();
+	if (vfs[POLAR_VFS_RAWSTOR]->vfs_env_destroy &&
+		polar_enable_shared_storage_mode == true)
+		vfs[POLAR_VFS_RAWSTOR]->vfs_env_destroy();
 
 	if (polar_vfs_env_destroy_hook)
 		polar_vfs_env_destroy_hook(VFS_ENV_DESTROY);
@@ -1180,7 +1186,13 @@ vfs_file_type(const char *path)
 		return POLAR_VFS_LOCAL_BIO;
 
 	if (strncmp(polar_disk_name, path + 1, polar_disk_strsize) == 0)
+	{
+		if (polar_datadir &&
+			strncmp(POLAR_VFS_PROTOCOL_RAWSTOR, polar_datadir,
+					strlen(POLAR_VFS_PROTOCOL_RAWSTOR)) == 0)
+			return POLAR_VFS_RAWSTOR;
 		return POLAR_VFS_PFS;
+	}
 
 	return POLAR_VFS_LOCAL_BIO;
 }
