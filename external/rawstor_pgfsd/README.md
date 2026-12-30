@@ -76,14 +76,85 @@ make -C external/rawstor_pgfsd
    wal_sync_method = open_datasync
    ```
 
+## Direct OST bootstrap for the MDS database
+
+Use this mode to store the PolarDB database used by RawStor MDS on the OSTs
+before MDS is available. The daemon opens two fixed-size, mirrored objects
+directly. Size them before import. Direct mode returns `ENOSPC` when the
+metadata journal or data object fills. It does not resize either object.
+
+Build with OpenSSL 3, xxHash and a compatible librawstor. The source build
+uses the tree's librawstd headers. If you build against the installed
+`rawstor.pc`, the Makefile uses the [pinned headers](vendor/rawstd/README.md)
+because librawstor does not install them. Set `RAWSTD_INC` to use another
+matching include directory.
+
+Configure a dedicated CASPaxos group per disk. Every node must use the same
+ordered list of peers, OSTs and OST UUIDs. Host IDs start at 1 and identify
+positions in the peer list. Each acceptor must have its own persistent state
+file on local storage. Never delete that file or restore an older copy to
+rejoin a running cluster. Run only one instance of each identity. Configure
+up to 64 members with stable endpoints. Names must resolve at startup and
+are cached until restart to keep DNS out of lease renewal.
+
+Consensus always uses TLS 1.3 with mutual authentication. Use a dedicated
+cluster CA and a separate certificate and private key per host. Each leaf
+must have exactly one DNS subject alternative name, `pgfs-N` for host ID N,
+and be valid for both client and server use. The old `--paxos-auth-key`
+option is no longer supported. Upgrade all members together.
+
+The coordinator reuses a mutually authenticated connection per peer with
+one RPC outstanding at a time. The acceptor dedicates a worker to each
+certificate identity. Source addresses may differ from listener addresses.
+Keep the listeners on an isolated network and restrict access to the daemon
+service account on peer hosts. Cold starts and reconnects still need TCP
+and TLS handshake capacity. Restart members to apply certificate changes.
+
+`--tls` controls the separate RawStor storage connections.
+
+Example for the first host, using the same service account and private
+socket directory as in Quick Start above.
+
+```bash
+rawstor-pgfsd --disk mdsdb --sock /run/rawstor-pgfsd/pgfsd.sock \
+  --tls --direct "ost://ost1:7777,ost://ost2:7777,ost://ost3:7777" \
+  --ost-ids "$OST_IDS" --write-manifest /var/lib/pgfs/system.manifest \
+  --host-id 1 --paxos-bind db1:19801 --paxos-peers db1:19801,db2:19801,db3:19801 \
+  --paxos-state /var/lib/pgfs/acceptor.state --paxos-ca /etc/pgfs/ca.pem \
+  --paxos-cert /etc/pgfs/node.pem --paxos-key /etc/pgfs/node.key \
+  --lease-ms 1200 --data-init-mb 4096 --fence-cmd /usr/local/sbin/pgfs-fence
+```
+
+Set `OST_IDS` to the comma-separated UUIDs of the listed OSTs. Start a
+majority before the first RW mount. Pass the resulting manifest to
+`rawstor-mds --system-manifest` so it reserves both system objects.
+Start replicas with the corresponding local identity, socket and state.
+A replica may omit `--direct` and `--mds` to retrieve the OST list from an
+already initialized group.
+
+A quorum decision cannot cancel a write already accepted by an OST.
+Configure an external fencing hook before any subsequent election. When
+`PGFS_CONTENDED=1` and `PGFS_OLD_OWNER=0x0`, the hook must isolate **all**
+older writers, including stalled candidates and already submitted I/O,
+before returning success. It must refuse stale requests and fail if it
+cannot verify isolation. Keep this policy consistent across all nodes.
+The local test explicitly opts into unsafe timed takeover instead.
+
 ## Test & Benchmark Scripts
 
 Under `external/rawstor_pgfsd/scripts/` (configure via `RAWSTOR_DIR` and `POLAR_PREFIX`):
 
 - `run_e2e.sh` — Primary + RO Replica (`LogIndex`), `pgbench`, MDS 2-object check, `SIGKILL` failover (`pg_ctl promote`), and restart recovery.
+- `test_mds_polardb.sh` runs the three-node direct bootstrap and failover suite with the PostgreSQL-enabled MDS from [librawstor #1039](https://github.com/rawstor/librawstor/pull/1039). It creates ephemeral test certificates and uses loopback storage connections.
 - `test_fencing.sh` — Frozen live-zombie fencing (`SIGSTOP` Primary + `rawstor-pgfsd` -> `promote` Replica -> `SIGCONT` zombie write rejected with `EIO`/`PANIC`).
 - `make check-wal RAWSTOR_DIR=/path/to/librawstor POLAR_PREFIX=/path/to/install` injects a flush failure during a synchronous commit and checks for a WAL sync PANIC.
 - `make check-protocol RAWSTOR_DIR=/path/to/librawstor` runs the protocol suite with a temporary test daemon that injects a flush failure on the writing handle and verifies error propagation and retry across workers and transports.
 - `test_protocol.sh` — Protocol and concurrency regressions (`instance_id` validation, descriptor access modes, SHM fast-write vs `ftruncate`/`O_TRUNC` tail zeroing, post-reclaim `ESTALE`, and RO->RW retained-FD safety).
 - `test_migration_s3.sh` — Zero-downtime logical replication migration from standalone PG 17 to PolarDB-on-RawStor with S3 metadata dogfooding.
 - `bench_vduse.sh` — Comparative `pgbench` benchmark against standalone PG 17 on `ext4`/`xfs` over `rawstor-vduse`.
+
+For the regression suites that use `raw://` OSTs (`check-protocol`,
+`check-wal`, `run_e2e.sh` and `test_fencing.sh`), build the daemon and
+run the scripts with a librawstor tree that includes the RawLogStore OST
+backend. The MDS branch used by the direct bootstrap test uses `file://`
+OSTs and does not support that backend.

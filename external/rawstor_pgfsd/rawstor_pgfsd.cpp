@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "polar_vfs/polar_rawstor_proto.h"
+#include "pgfs_caspaxos.hpp"
 
 #include <rawstor/object.h>
 #include <rawstor/rawio.h>
@@ -252,6 +253,16 @@ int sync_cb_io(size_t res, int err, void* d) {
 
 struct Config {
     std::string mds_uri = "mds://127.0.0.1:7776";
+    bool mds_explicit = false;
+    std::string direct_osts_csv;
+    std::vector<std::string> direct_osts;
+    std::vector<std::string> direct_ost_ids;
+    std::string write_manifest_path;
+    uint64_t host_id = 0;
+    std::string paxos_bind;
+    std::vector<std::string> paxos_peers;
+    std::string paxos_state_path;
+    std::string paxos_ca, paxos_cert, paxos_key;
     std::string sock_path = PGFS_DEFAULT_SOCK;
     std::string default_disk = "pg1";
     std::string fence_cmd;
@@ -260,6 +271,44 @@ struct Config {
     bool insecure = true;
     bool allow_unsafe_timed_takeover = false;
 };
+
+static void sleep_monotonic_ms(uint64_t ms) {
+    struct timespec target {};
+    clock_gettime(CLOCK_MONOTONIC, &target);
+    target.tv_sec += static_cast<time_t>(ms / 1000ULL);
+    target.tv_nsec += static_cast<long>((ms % 1000ULL) * 1000000ULL);
+    if (target.tv_nsec >= 1000000000L) {
+        target.tv_sec += 1;
+        target.tv_nsec -= 1000000000L;
+    }
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, nullptr) == EINTR) {
+    }
+}
+
+static bool parse_strict_u64(const char* s, uint64_t& out) {
+    if (!s || s[0] < '0' || s[0] > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || end == nullptr || *end != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t comma = s.find(',', pos);
+        if (comma == std::string::npos) comma = s.size();
+        if (comma == pos || comma + 1 == s.size()) return {};
+        auto item = s.substr(pos, comma - pos);
+        if (item.find_first_of(" \t\r\n") != std::string::npos) return {};
+        out.push_back(std::move(item));
+        pos = comma + 1;
+    }
+    return out;
+}
 
 struct OpStats {
     std::atomic<uint64_t> pread_cnt{0}, pread_ns{0}, pwrite_cnt{0}, pwrite_ns{0};
@@ -492,6 +541,17 @@ class PgfsDaemon {
 public:
     explicit PgfsDaemon(Config cfg) : cfg_(std::move(cfg)) {}
 
+    ~PgfsDaemon() {
+        stop_paxos_threads();
+        for (auto& w : workers_) w->stop_and_join();
+        workers_.clear();
+        close_storage_objects();
+        if (queue_) { rawio_queue_delete(queue_); queue_ = nullptr; }
+        if (stop_efd_ >= 0) { close(stop_efd_); stop_efd_ = -1; g_stop_efd = -1; }
+        if (meta_efd_ >= 0) { close(meta_efd_); meta_efd_ = -1; }
+        if (rawstor_inited_) { rawstor_terminate(); rawstor_inited_ = false; }
+    }
+
     bool init(int listen_fd) {
         listen_fd_ = listen_fd;
         RawstorOpts opts {};
@@ -508,6 +568,7 @@ public:
             fprintf(stderr, "rawstor_initialize failed: %d (%s)\n", rc, strerror(rc < 0 ? -rc : rc));
             return false;
         }
+        rawstor_inited_ = true;
         if (int rc = create_io_queue(&queue_); rc != 0) {
             fprintf(stderr, "rawio_queue_create failed: %d (%s)\n", rc, strerror(rc < 0 ? -rc : rc));
             return false;
@@ -516,6 +577,22 @@ public:
         meta_efd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (stop_efd_ < 0 || meta_efd_ < 0) { perror("eventfd"); return false; }
         g_stop_efd = stop_efd_;
+
+        if (!cfg_.paxos_peers.empty()) {
+            auto tls = pgfs::detail::make_context(cfg_.paxos_ca, cfg_.paxos_cert,
+                                                   cfg_.paxos_key, cfg_.host_id);
+            if (!tls) {
+                fprintf(stderr, "Cannot load CASPaxos mTLS identity for pgfs-%llu\n",
+                        (unsigned long long)cfg_.host_id);
+                return false;
+            }
+            paxos_server_ = std::make_unique<pgfs::CasPaxosAcceptorServer>(
+                cfg_.paxos_bind, cfg_.paxos_state_path, tls, cfg_.paxos_peers);
+            if (!paxos_server_->start()) return false;
+            paxos_coord_ = std::make_unique<pgfs::CasPaxosCoordinator>(
+                cfg_.host_id, cfg_.paxos_peers, tls);
+            if (!paxos_coord_->resolved()) return false;
+        }
 
         unsigned int nw = std::max(1U, std::min(cfg_.workers, kMaxWorkers));
         for (unsigned int i = 0; i < nw; ++i) {
@@ -530,6 +607,9 @@ public:
                 return false;
             }
         }
+        if (paxos_coord_) {
+            paxos_renew_thr_ = std::thread([this] { paxos_renew_loop(); });
+        }
         return true;
     }
 
@@ -539,7 +619,24 @@ public:
     bool is_mounted() const { return mounted_atomic_.load(std::memory_order_acquire); }
     bool is_remounting() const { return remounting_atomic_.load(std::memory_order_acquire); }
     bool is_writable() const { return writable_atomic_.load(std::memory_order_acquire); }
-    bool is_fenced() const { return fenced_atomic_.load(std::memory_order_acquire); }
+    bool is_fenced() const {
+        return fenced_atomic_.load(std::memory_order_acquire) ||
+               paxos_fenced_atomic_.load(std::memory_order_acquire);
+    }
+    bool is_write_lease_valid(int64_t now) const {
+        if (is_fenced() || !is_writable() || !is_mounted()) return false;
+        if (cfg_.lease_ms == 0) return true;
+        // Stop admission early. Only the external hook can isolate accepted I/O.
+        const int64_t margin_ms = paxos_coord_ ? std::min<int64_t>(200, (int64_t)cfg_.lease_ms / 4) : 0;
+        if (now + margin_ms >= lease_valid_until_atomic_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (paxos_coord_) {
+            int64_t paxos_until = paxos_lease_until_ms_.load(std::memory_order_acquire);
+            if (paxos_until <= 0 || now + margin_ms >= paxos_until) return false;
+        }
+        return true;
+    }
     uint64_t data_gen() const { return data_gen_.load(std::memory_order_acquire); }
     uint64_t data_alloc_size() const { return data_alloc_size_atomic_.load(std::memory_order_acquire); }
     int64_t lease_valid_until_ms() const { return lease_valid_until_atomic_.load(std::memory_order_acquire); }
@@ -612,9 +709,11 @@ public:
             if (in_sync_slowpath_ == 0 && discard_inflight_ == 0) reap_retiring_data_objs(false);
             if (mounted_ && writable_ && !fenced_) {
                 maybe_kick_lease_check(now_mono_ms());
-                maybe_kick_pregrow();
-                reap_deferred_frees();
-                if (!dirty_pages_.empty() && !meta_flush_inflight_) maybe_start_meta_flush();
+                if (!fenced_) {
+                    maybe_kick_pregrow();
+                    reap_deferred_frees();
+                    if (!dirty_pages_.empty() && !meta_flush_inflight_) maybe_start_meta_flush();
+                }
             }
             if (!deferred_read_conns_.empty() || has_pending_meta_tasks() || has_ready_grow_waiters()) continue;
             rawio_wait_timeout(queue_, 50);
@@ -643,6 +742,7 @@ public:
         if (mounted_) {
             flush_and_release_writable_mount("shutdown");
         }
+        stop_paxos_threads();
         close_storage_objects();
         if (queue_) { rawio_queue_delete(queue_); queue_ = nullptr; }
         if (stop_efd_ >= 0) { close(stop_efd_); stop_efd_ = -1; g_stop_efd = -1; }
@@ -650,13 +750,184 @@ public:
         for (auto* c : all_conns_) delete c;
         all_conns_.clear();
         stats_.dump();
-        rawstor_terminate();
+        if (rawstor_inited_) { rawstor_terminate(); rawstor_inited_ = false; }
     }
 
 private:
+    void wake_meta_loop() {
+        if (meta_efd_ >= 0) {
+            uint64_t one = 1;
+            ssize_t r = write(meta_efd_, &one, sizeof(one));
+            (void)r;
+        }
+    }
+
+    void stop_paxos_threads() {
+        {
+            std::lock_guard<std::mutex> lk(paxos_state_mu_);
+            paxos_stop_.store(true, std::memory_order_release);
+        }
+        paxos_cv_.notify_all();
+        if (paxos_renew_thr_.joinable()) paxos_renew_thr_.join();
+        if (paxos_server_) paxos_server_->stop();
+    }
+
+    void set_paxos_epoch_state(uint64_t epoch, int64_t lease_until_ms, bool clear_fenced) {
+        {
+            std::lock_guard<std::mutex> lk(paxos_state_mu_);
+            ++paxos_mount_gen_;
+            paxos_active_epoch_.store(epoch, std::memory_order_release);
+            paxos_lease_until_ms_.store(lease_until_ms, std::memory_order_release);
+            if (clear_fenced) {
+                paxos_fenced_atomic_.store(false, std::memory_order_release);
+            }
+        }
+        paxos_cv_.notify_all();
+    }
+
     std::string target_uri(const std::string& uuid) const {
+        if (!cfg_.direct_osts.empty()) {
+            std::string out;
+            for (size_t i = 0; i < cfg_.direct_osts.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                const std::string& base = cfg_.direct_osts[i];
+                out += (!base.empty() && base.back() == '/') ? (base + uuid) : (base + "/" + uuid);
+            }
+            return out;
+        }
         return (!cfg_.mds_uri.empty() && cfg_.mds_uri.back() == '/')
                    ? (cfg_.mds_uri + uuid) : (cfg_.mds_uri + "/" + uuid);
+    }
+
+    int write_system_manifest_if_configured() const {
+        if (cfg_.write_manifest_path.empty() || cfg_.direct_osts.empty()) return 0;
+        if (cfg_.direct_ost_ids.size() != cfg_.direct_osts.size()) {
+            fprintf(stderr, "[rawstor-pgfsd] manifest requires --ost-ids count (%zu) == --direct count (%zu)\n",
+                    cfg_.direct_ost_ids.size(), cfg_.direct_osts.size());
+            return EINVAL;
+        }
+        std::string tmp = cfg_.write_manifest_path + ".tmp.XXXXXX";
+        int fd = mkostemp(tmp.data(), O_CLOEXEC);
+        if (fd < 0) {
+            int err = errno;
+            perror("write manifest");
+            return err ? err : EIO;
+        }
+        (void)fchmod(fd, 0600);
+        FILE* f = fdopen(fd, "w");
+        if (!f) {
+            int err = errno;
+            close(fd);
+            unlink(tmp.c_str());
+            perror("write manifest fdopen");
+            return err ? err : EIO;
+        }
+        fprintf(f, "meta_uuid=%s\n", meta_uuid_.c_str());
+        fprintf(f, "meta_size=%llu\n", (unsigned long long)meta_alloc_size_);
+        fprintf(f, "data_uuid=%s\n", data_uuid_.c_str());
+        fprintf(f, "data_size=%llu\n", (unsigned long long)data_alloc_size_);
+        for (size_t i = 0; i < cfg_.direct_osts.size(); ++i) {
+            fprintf(f, "ost=%s %s\n", cfg_.direct_ost_ids[i].c_str(), cfg_.direct_osts[i].c_str());
+        }
+        bool ok = (fflush(f) == 0) && (ferror(f) == 0) && (fsync(fileno(f)) == 0);
+        int saved_err = ok ? 0 : (errno ? errno : EIO);
+        if (fclose(f) != 0 && ok) { ok = false; saved_err = errno ? errno : EIO; }
+        if (!ok || rename(tmp.c_str(), cfg_.write_manifest_path.c_str()) != 0) {
+            if (ok) saved_err = errno ? errno : EIO;
+            unlink(tmp.c_str());
+            fprintf(stderr, "[rawstor-pgfsd] write manifest %s failed: %s\n",
+                    cfg_.write_manifest_path.c_str(), strerror(saved_err));
+            return saved_err;
+        }
+        size_t slash = cfg_.write_manifest_path.rfind('/');
+        std::string dir = (slash == std::string::npos)
+                              ? "."
+                              : (slash == 0 ? "/" : cfg_.write_manifest_path.substr(0, slash));
+        int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd < 0) {
+            int err = errno ? errno : EIO;
+            perror("write manifest open dir");
+            return err;
+        }
+        bool dir_ok = (fsync(dfd) == 0);
+        int derr = dir_ok ? 0 : (errno ? errno : EIO);
+        close(dfd);
+        if (!dir_ok) {
+            fprintf(stderr, "[rawstor-pgfsd] write manifest dir fsync failed: %s\n", strerror(derr));
+            return derr;
+        }
+        fprintf(stderr, "[rawstor-pgfsd] wrote system manifest %s (meta=%s data=%s)\n",
+                cfg_.write_manifest_path.c_str(), meta_uuid_.c_str(), data_uuid_.c_str());
+        return 0;
+    }
+
+    void paxos_renew_loop() {
+        uint64_t next_wait_ms = std::max<uint64_t>(50, cfg_.lease_ms / 3);
+        while (true) {
+            uint64_t gen = 0, ep = 0;
+            {
+                std::unique_lock<std::mutex> lk(paxos_state_mu_);
+                paxos_cv_.wait_for(lk, std::chrono::milliseconds(next_wait_ms), [this] {
+                    return paxos_stop_.load(std::memory_order_acquire);
+                });
+                if (paxos_stop_.load(std::memory_order_acquire)) break;
+                if (cfg_.lease_ms == 0 ||
+                    !mounted_atomic_.load(std::memory_order_acquire) ||
+                    !writable_atomic_.load(std::memory_order_acquire) ||
+                    fenced_atomic_.load(std::memory_order_acquire) ||
+                    paxos_fenced_atomic_.load(std::memory_order_acquire)) {
+                    next_wait_ms = std::max<uint64_t>(50, cfg_.lease_ms / 3);
+                    continue;
+                }
+                gen = paxos_mount_gen_;
+                ep = paxos_active_epoch_.load(std::memory_order_acquire);
+            }
+            if (ep == 0) continue;
+
+            int64_t t_start = now_mono_ms();
+            pgfs::PolarClusterState st {};
+            int rc = paxos_coord_->renew_lease(ep, st);
+
+            bool should_wake_meta = false;
+            {
+                std::lock_guard<std::mutex> lk(paxos_state_mu_);
+                if (paxos_stop_.load(std::memory_order_acquire)) break;
+                // Ignore stale result if a remount / umount / self-fence changed
+                // the active epoch or mount generation while renew_lease ran.
+                if (paxos_mount_gen_ != gen ||
+                    paxos_active_epoch_.load(std::memory_order_acquire) != ep ||
+                    fenced_atomic_.load(std::memory_order_acquire)) {
+                    next_wait_ms = std::max<uint64_t>(50, cfg_.lease_ms / 3);
+                    continue;
+                }
+                if (rc == 0) {
+                    extend_paxos_deadline_locked(t_start + (int64_t)cfg_.lease_ms);
+                    next_wait_ms = std::max<uint64_t>(50, cfg_.lease_ms / 3);
+                } else if (rc == ESTALE) {
+                    fprintf(stderr, "[rawstor-pgfsd] CASPaxos renew_lease ESTALE (my_epoch=%llu cluster_epoch=%llu owner=%llu)\n",
+                            (unsigned long long)ep, (unsigned long long)st.epoch,
+                            (unsigned long long)st.primary_hostid);
+                    paxos_fenced_atomic_.store(true, std::memory_order_release);
+                    paxos_lease_until_ms_.store(0, std::memory_order_release);
+                    should_wake_meta = true;
+                } else {
+                    int64_t until = paxos_lease_until_ms_.load(std::memory_order_acquire);
+                    if (until <= 0 || now_mono_ms() >= until) {
+                        fprintf(stderr, "[rawstor-pgfsd] CASPaxos lease EXPIRED (err=%d my_epoch=%llu)\n",
+                                rc, (unsigned long long)ep);
+                        paxos_fenced_atomic_.store(true, std::memory_order_release);
+                        paxos_lease_until_ms_.store(0, std::memory_order_release);
+                        should_wake_meta = true;
+                    } else {
+                        // Retry quickly on transient failure before lease expires.
+                        next_wait_ms = 50;
+                    }
+                }
+            }
+            if (should_wake_meta) {
+                wake_meta_loop();
+            }
+        }
     }
 
     void update_meta_sync_flag() {
@@ -742,8 +1013,27 @@ private:
         return sr.error;
     }
 
+    // Check on the queue that submits the write, after any blocking opens
+    // or metadata work. During mount only a fresh majority may extend time.
+    int check_paxos_write() {
+        if (!paxos_coord_) return 0;
+        if (!writable_ || is_fenced()) return EIO;
+        if (now_mono_ms() < paxos_lease_until_ms_.load(std::memory_order_acquire)) return 0;
+        if (!mounted_ && is_remounting()) return renew_claim_sync(paxos_active_epoch_.load());
+        return EIO;
+    }
+
     int rs_create(const std::string& uuid, uint64_t size, uint64_t csz) {
-        RawstorObjectSpec spec {}; spec.size = size; spec.width = cfg_.width; spec.chunk_size = csz;
+        if (int e = check_paxos_write(); e) return e;
+        RawstorObjectSpec spec {};
+        spec.size = size;
+        if (!cfg_.direct_osts.empty()) {
+            spec.width = static_cast<uint8_t>(cfg_.direct_osts.size());
+            spec.chunk_size = 0; // single-chunk standalone mirrored object
+        } else {
+            spec.width = cfg_.width;
+            spec.chunk_size = csz;
+        }
         std::string u = target_uri(uuid);
         return rs_sync([&](SyncRes* s) { return rawstor_target_create(queue_, u.c_str(), &spec, sync_cb_status, s); });
     }
@@ -760,6 +1050,7 @@ private:
         return rs_sync([&](SyncRes* s) { return rawstor_object_close(h, sync_cb_status, s); });
     }
     int rs_resize(const std::string& uuid, uint64_t sz) {
+        if (int e = check_paxos_write(); e) return e;
         std::string u = target_uri(uuid);
         return rs_sync([&](SyncRes* s) { return rawstor_target_resize(queue_, u.c_str(), sz, sync_cb_status, s); });
     }
@@ -781,12 +1072,14 @@ private:
         return n == 0 ? 0 : rs_io_sync(n, [&](SyncRes* s) { return rawstor_object_pread(o, b, n, off, sync_cb_io, s); });
     }
     int rs_pwrite_sync(RawstorObject* o, const void* b, size_t n, uint64_t off, bool sync) {
+        if (int e = check_paxos_write(); e) return e;
         return n == 0 ? 0 : rs_io_sync(n, [&](SyncRes* s) { return rawstor_object_pwrite(o, b, n, off, sync, sync_cb_io, s); });
     }
     int rs_flush_sync(RawstorObject* o) {
         return rs_sync([&](SyncRes* s) { return rawstor_object_flush(o, sync_cb_status, s); });
     }
     int rs_write_zeroes_sync(RawstorObject* o, size_t n, uint64_t off, bool unmap, bool sync = false) {
+        if (int e = check_paxos_write(); e) return e;
         return n == 0 ? 0 : rs_io_sync(n, [&](SyncRes* s) {
             return rawstor_object_write_zeroes(o, n, off, unmap, sync, sync_cb_io, s);
         });
@@ -865,6 +1158,7 @@ private:
         fenced_atomic_.store(true, std::memory_order_release);
         writable_atomic_.store(false, std::memory_order_release);
         lease_valid_until_atomic_.store(0, std::memory_order_release);
+        set_paxos_epoch_state(0, 0, false);
         data_gen_.fetch_add(1, std::memory_order_release);
         fprintf(stderr, "[rawstor-pgfsd] *** SELF-FENCED (%s) disk='%s' my_epoch=%llu my_owner=0x%llx ***\n",
                 reason, disk_name_.c_str(), (unsigned long long)my_epoch_, (unsigned long long)my_owner_id_);
@@ -882,6 +1176,9 @@ private:
     int write_lease_sync(uint64_t epoch, uint64_t owner_id, uint64_t lease_ms,
                          uint64_t min_journal_blks, uint64_t min_seqno,
                          const std::vector<LeaseOwner>& unfenced) {
+        if (paxos_coord_) {
+            if (int e = renew_claim_sync(epoch); e) return e;
+        }
         if (unfenced.size() > kMaxUnfencedOwners) return EIO;
         uint8_t page[kPageSize] {};
         LeaseBlock lb {};
@@ -900,9 +1197,28 @@ private:
         return err ? err : rs_flush_sync(meta_obj_);
     }
 
+    // Both renewal paths publish under paxos_state_mu_. An older
+    // request completing late must not shorten a newer lease.
+    void extend_paxos_deadline_locked(int64_t deadline) {
+        if (deadline > paxos_lease_until_ms_.load())
+            paxos_lease_until_ms_.store(deadline, std::memory_order_release);
+    }
+
+    int renew_claim_sync(uint64_t epoch) {
+        if (!epoch || epoch != paxos_active_epoch_.load() || is_fenced()) return ESTALE;
+        int64_t deadline = now_mono_ms() + (int64_t)cfg_.lease_ms;
+        pgfs::PolarClusterState state {};
+        if (int e = paxos_coord_->renew_lease(epoch, state); e) return e;
+        std::lock_guard<std::mutex> lk(paxos_state_mu_);
+        if (now_mono_ms() >= deadline || is_fenced() || epoch != paxos_active_epoch_.load()) return ESTALE;
+        extend_paxos_deadline_locked(deadline);
+        return 0;
+    }
+
     // Linearizable ownership check via MDS claim objects:
     // epoch E is active iff claim(E) still exists AND claim(E + 1) does not.
     int verify_claim_active_sync(uint64_t epoch) {
+        if (paxos_coord_) return renew_claim_sync(epoch);
         RawstorObjectSpec sp {};
         int cur = rs_spec(claim_uuid_for_epoch(epoch), sp);
         if (cur != 0) return (cur == ENOENT) ? ESTALE : cur;
@@ -962,13 +1278,13 @@ private:
 
     int run_external_fence_cmd(uint64_t old_epoch, uint64_t old_owner,
                                uint64_t new_epoch, uint64_t new_owner,
-                               bool contended) {
+                               bool contended, const char* disk = nullptr) {
         if (cfg_.fence_cmd.empty()) return EPERM;
         pid_t pid = fork();
         if (pid < 0) return errno;
         if (pid == 0) {
             char buf[64];
-            setenv("PGFS_DISK", disk_name_.c_str(), 1);
+            setenv("PGFS_DISK", disk ? disk : disk_name_.c_str(), 1);
             snprintf(buf, sizeof(buf), "%llu", (unsigned long long)old_epoch);
             setenv("PGFS_OLD_EPOCH", buf, 1);
             snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)old_owner);
@@ -1021,7 +1337,18 @@ private:
 
     int verify_lease_before_write() {
         if (fenced_) return EIO;
+        if (paxos_fenced_atomic_.load(std::memory_order_acquire)) {
+            trigger_self_fence("CASPaxos lease stolen");
+            return EIO;
+        }
         if (!writable_) return EROFS;
+        if (paxos_coord_ && cfg_.lease_ms > 0) {
+            int64_t paxos_until = paxos_lease_until_ms_.load(std::memory_order_acquire);
+            if (paxos_until <= 0 || now_mono_ms() >= paxos_until) {
+                trigger_self_fence("CASPaxos lease expired");
+                return EIO;
+            }
+        }
         if (cfg_.lease_ms == 0 || now_mono_ms() < lease_valid_until_ms_) return 0;
 
         LeaseBlock lb {};
@@ -1059,6 +1386,17 @@ private:
     }
 
     void maybe_kick_lease_check(int64_t now) {
+        if (paxos_fenced_atomic_.load(std::memory_order_acquire)) {
+            trigger_self_fence("CASPaxos lease stolen");
+            return;
+        }
+        if (paxos_coord_ && cfg_.lease_ms > 0) {
+            int64_t paxos_until = paxos_lease_until_ms_.load(std::memory_order_acquire);
+            if (paxos_until <= 0 || now >= paxos_until) {
+                trigger_self_fence("CASPaxos lease expired");
+                return;
+            }
+        }
         if (cfg_.lease_ms == 0 || lease_check_inflight_ || !meta_obj_) return;
         if (now - last_lease_check_ms_ < std::max<int64_t>(50, (int64_t)cfg_.lease_ms / 4)) return;
         last_lease_check_ms_ = lease_check_start_ms_ = now;
@@ -1255,6 +1593,13 @@ private:
 
     void maybe_kick_pregrow(uint64_t extra_need = 0) {
         if (!mounted_ || !writable_ || fenced_ || grow_unsupported_ || grow_state_ != GrowState::Idle) return;
+        if (!cfg_.direct_osts.empty()) {
+            if (extra_need > 0) {
+                fprintf(stderr, "[rawstor-pgfsd] direct mode: data_obj cap %llu MiB reached (no resize)\n",
+                        (unsigned long long)(data_alloc_size_ >> 20));
+            }
+            return;
+        }
         const uint64_t low_wm = std::min<uint64_t>(
             kGrowLowWatermark, std::max<uint64_t>(kDataChunkSize, data_alloc_size_ / 2));
         if (extra_need == 0) {
@@ -1391,6 +1736,7 @@ private:
             const auto& front = deferred_frees_.front();
             // Gate zeroing on grace delay AND durable JOP_EXTENT_RECLAIM persistence.
             if (!front.reclaim_logged || front.required_seqno > durable_seqno_ || front.due_mono_ms > now) break;
+            if (check_paxos_write()) break;
             auto df = front; deferred_frees_.pop_front();
             auto* ctx = new DiscardCtx{ this, df.phys_off, df.len };
             discard_inflight_++;
@@ -1594,6 +1940,12 @@ private:
             if (auto it = path_to_ino_.find(path); it != path_to_ino_.end())
                 if (auto iit = inodes_.find(it->second); iit != inodes_.end())
                     iit->second->mode = (iit->second->mode & S_IFMT) | (mode_bits & 07777);
+        } else if (op == JOP_FENCE) {
+            uint64_t fep = 0, fown = 0, paxos_ep = 0;
+            if (get_u64(data, len, p, fep) && get_u64(data, len, p, fown)) {
+                uint64_t seen_ep = get_u64(data, len, p, paxos_ep) ? paxos_ep : fep;
+                if (seen_ep > observed_paxos_epoch_) observed_paxos_epoch_ = seen_ep;
+            }
         }
     }
 
@@ -1602,11 +1954,13 @@ private:
         if (!writable_ || !meta_obj_) return EROFS;
         size_t rec_total = sizeof(JournalRecHeader) + payload.size();
         if (sizeof(JournalBlockHeader) + rec_total > kPageSize) return ENAMETOOLONG;
-        if (sizeof(JournalBlockHeader) + cur_blk_used_ + rec_total > kPageSize) {
-            cur_blk_idx_++; cur_blk_gen_ = 0; cur_blk_used_ = 0;
-            memset(cur_blk_buf_, 0, kPageSize);
-        }
-        if (kJournalOff + (cur_blk_idx_ + 1) * kPageSize > meta_alloc_size_) {
+        const bool rollover = sizeof(JournalBlockHeader) + cur_blk_used_ + rec_total > kPageSize;
+        const uint64_t target = cur_blk_idx_ + (rollover ? 1 : 0);
+        if (kJournalOff + (target + 1) * kPageSize > meta_alloc_size_) {
+            if (!cfg_.direct_osts.empty()) {
+                fprintf(stderr, "[rawstor-pgfsd] direct mode: meta_obj cap reached (no resize)\n");
+                return ENOSPC;
+            }
             in_sync_slowpath_++;
             while (meta_flush_inflight_) rawio_wait_timeout(queue_, 5);
             if (!dirty_pages_.empty()) flush_meta_sync(true);
@@ -1620,6 +1974,12 @@ private:
             if (fenced_ || !writable_ || !meta_obj_) return EIO;
         }
 
+        // A failed rollover must leave the previous page available for smaller records.
+        if (rollover) {
+            cur_blk_idx_ = target;
+            cur_blk_gen_ = cur_blk_used_ = 0;
+            memset(cur_blk_buf_, 0, kPageSize);
+        }
         JournalRecHeader rh { ++last_seqno_, op, 0, (uint32_t)payload.size() };
         uint8_t* dst = cur_blk_buf_ + sizeof(JournalBlockHeader) + cur_blk_used_;
         memcpy(dst, &rh, sizeof(rh));
@@ -1700,6 +2060,10 @@ private:
             s->finish_meta_flush(err, s->meta_cur_was_sync_);
             return 0;
         };
+        if (int e = check_paxos_write(); e) {
+            finish_meta_flush(e, false);
+            return;
+        }
         if (int rc = rawstor_object_pwrite(meta_obj_, meta_write_buf_.data(), meta_write_buf_.size(),
                                            kJournalOff + first_blk * kPageSize, meta_cur_was_sync_, wcb, this); rc != 0)
             finish_meta_flush(-rc, false);
@@ -1977,9 +2341,9 @@ private:
         fprintf(stderr, "[rawstor-pgfsd] %s disk='%s' flags=0x%x (rw=%d force=%d)\n",
                 is_remount ? "REMOUNT" : "MOUNT", dname.c_str(), mnt_flags, want_rw ? 1 : 0, force ? 1 : 0);
 
-        if (mounted_ && !is_remount && !fenced_ && disk_name_ == dname &&
+        if (mounted_ && !is_remount && !is_fenced() && disk_name_ == dname &&
             (writable_ == want_rw || ((mnt_flags & PGFS_MNT_TOOL) && !want_rw))) {
-            return writable_ ? 0 : refresh_meta_from_storage(false);
+            return writable_ ? verify_lease_before_write() : refresh_meta_from_storage(false);
         }
 
         {
@@ -1991,11 +2355,104 @@ private:
             }
         }
 
+        // In CASPaxos mode without explicit --direct or --mds, pull OST list from cluster state.
+        if (paxos_coord_ && cfg_.direct_osts.empty() && cfg_.mds_uri.empty()) {
+            pgfs::PolarClusterState st {};
+            if (paxos_coord_->read_state(st) == 0 && st.ost_list[0] != '\0') {
+                std::unique_lock<std::shared_mutex> lk(ns_mu_);
+                cfg_.direct_osts_csv = st.ost_list;
+                cfg_.direct_osts = split_csv(cfg_.direct_osts_csv);
+            }
+        }
+
+        const std::string target_meta_uuid = deterministic_uuid("rawstor-pgfs-meta-v2:" + dname);
+        const std::string target_data_uuid = deterministic_uuid("rawstor-pgfs-data-v2:" + dname);
+        if (paxos_coord_ && cfg_.direct_osts.empty() && cfg_.mds_uri.empty()) return ENODEV;
+        if (paxos_coord_ && mounted_ && writable_ && want_rw && !is_fenced() &&
+            disk_name_ == dname) return verify_lease_before_write();
+
+        // Acquire CASPaxos Primary lease BEFORE tearing down any existing RO mount.
+        // That way, a losing RO replica in a concurrent promote stays mounted and healthy.
+        uint64_t paxos_won_epoch = 0;
+        uint64_t prev_paxos_lease_ms = 0;
+
+        int64_t paxos_acq_ms = 0;
+        if (paxos_coord_) {
+            if (want_rw) {
+                paxos_acq_ms = now_mono_ms();
+                pgfs::PolarClusterState st {};
+                uint64_t exp_ep = (is_remount || force) ? observed_paxos_epoch_ : 0;
+                int perr = paxos_coord_->acquire_primary(
+                    cfg_.lease_ms, is_remount || force, exp_ep,
+                    target_meta_uuid, target_data_uuid, cfg_.direct_osts_csv, st,
+                    &prev_paxos_lease_ms, !cfg_.fence_cmd.empty() || cfg_.allow_unsafe_timed_takeover
+                );
+                if (perr != 0) {
+                    // EBUSY returns a quorum-decided state. A winner may have
+                    // failed before journaling its epoch. Keep this request
+                    // refused and use that epoch only on a subsequent retry.
+                    if (perr == EBUSY && st.epoch > observed_paxos_epoch_)
+                        observed_paxos_epoch_ = st.epoch;
+                    fprintf(stderr, "[rawstor-pgfsd] CASPaxos acquire_primary REFUSED (err=%d cluster_epoch=%llu owner=%llu)\n",
+                            perr, (unsigned long long)st.epoch, (unsigned long long)st.primary_hostid);
+                    return perr;
+                }
+                paxos_won_epoch = st.epoch;
+                observed_paxos_epoch_ = st.epoch;
+                fprintf(stderr, "[rawstor-pgfsd] CASPaxos acquire_primary WON epoch=%llu host_id=%llu bootstrap_gen=%llu\n",
+                        (unsigned long long)st.epoch, (unsigned long long)cfg_.host_id,
+                        (unsigned long long)st.bootstrap_gen);
+            } else {
+                pgfs::PolarClusterState st {};
+                int rerr = paxos_coord_->read_state(st);
+                if (rerr != 0) {
+                    fprintf(stderr, "[rawstor-pgfsd] CASPaxos RO read_state FAILED (err=%d)\n", rerr);
+                    return rerr;
+                }
+                if (st.bootstrap_gen && (target_meta_uuid != st.meta_uuid ||
+                    target_data_uuid != st.data_uuid || cfg_.direct_osts_csv != st.ost_list))
+                    return EINVAL;
+                if (st.epoch > observed_paxos_epoch_) {
+                    observed_paxos_epoch_ = st.epoch;
+                }
+            }
+        }
+
+        // Isolate every older epoch, including owners that never wrote
+        // LeaseBlock. Keep the current RO mount intact if isolation fails.
+        if (paxos_won_epoch > 1) {
+            if (int e = require_fence_policy("CASPaxos takeover"); e) return e;
+            if (!cfg_.fence_cmd.empty()) {
+                if (int e = run_external_fence_cmd(paxos_won_epoch - 1, 0,
+                        paxos_won_epoch, cfg_.host_id, true, dname.c_str()); e) return e;
+            }
+            pgfs::PolarClusterState renewed {};
+            paxos_acq_ms = now_mono_ms();
+            if (int e = paxos_coord_->renew_lease(paxos_won_epoch, renewed); e) return e;
+        }
+
+        bool mount_committed = false;
         struct Guard {
             PgfsDaemon* s;
-            explicit Guard(PgfsDaemon* p) : s(p) { s->in_sync_slowpath_++; s->remounting_atomic_.store(true, std::memory_order_release); }
-            ~Guard() { s->remounting_atomic_.store(false, std::memory_order_release); s->in_sync_slowpath_--; for (auto& w : s->workers_) w->kick(); }
-        } guard(this);
+            bool& committed;
+            explicit Guard(PgfsDaemon* p, bool& c) : s(p), committed(c) {
+                s->in_sync_slowpath_++;
+                s->remounting_atomic_.store(true, std::memory_order_release);
+            }
+            ~Guard() {
+                if (!committed) {
+                    s->mounted_ = false;
+                    s->writable_ = false;
+                    s->mounted_atomic_.store(false, std::memory_order_release);
+                    s->writable_atomic_.store(false, std::memory_order_release);
+                    s->set_paxos_epoch_state(0, 0, false);
+                    s->close_storage_objects();
+                }
+                s->remounting_atomic_.store(false, std::memory_order_release);
+                s->in_sync_slowpath_--;
+                for (auto& w : s->workers_) w->kick();
+            }
+        } guard(this, mount_committed);
 
         const bool was_mounted = mounted_;
         mounted_ = false;
@@ -2019,6 +2476,11 @@ private:
         dirty_pages_.clear(); inflight_dirty_pages_.clear(); deferred_frees_.clear(); unzeroed_extents_.clear();
         truncated_inodes_.clear(); startup_retained_inos_.clear();
         fenced_ = false; fenced_atomic_.store(false, std::memory_order_release);
+        set_paxos_epoch_state(
+            want_rw ? paxos_won_epoch : 0,
+            (want_rw && paxos_won_epoch > 0 && cfg_.lease_ms > 0) ? (paxos_acq_ms + (int64_t)cfg_.lease_ms) : 0,
+            true
+        );
         meta_unsynced_ = false; update_meta_sync_flag();
         min_journal_blks_ = 0; min_seqno_ = 0;
         my_epoch_ = 0; my_owner_id_ = 0;
@@ -2029,14 +2491,13 @@ private:
         {
             std::unique_lock<std::shared_mutex> lk(ns_mu_);
             disk_name_ = dname;
-            meta_uuid_ = deterministic_uuid("rawstor-pgfs-meta-v2:" + disk_name_);
-            data_uuid_ = deterministic_uuid("rawstor-pgfs-data-v2:" + disk_name_);
+            meta_uuid_ = target_meta_uuid;
+            data_uuid_ = target_data_uuid;
         }
         writable_ = want_rw;
         writable_atomic_.store(want_rw, std::memory_order_release);
 
-        // Every RW mount (both fresh initialization and takeover) is serialized
-        // through the same monotonic MDS epoch-claim protocol. For fresh mounts
+        // Direct mounts use the consensus epoch in place of MDS claim objects. For fresh mounts
         // where meta_obj does not exist yet, claim epoch 1 BEFORE creating
         // meta_obj so two concurrent initializers cannot both bypass fencing.
         RawstorObjectSpec mspec {}, dspec {};
@@ -2066,6 +2527,10 @@ private:
         };
 
         auto acquire_epoch_claim = [&](uint64_t start_epoch) -> int {
+            if (paxos_coord_) {
+                target_epoch = paxos_won_epoch;
+                return target_epoch < start_epoch ? ESTALE : renew_claim_sync(target_epoch);
+            }
             target_epoch = std::max<uint64_t>(start_epoch, 1);
             for (int race_round = 0; race_round < 64; ++race_round) {
                 int cerr = rs_create(claim_uuid_for_epoch(target_epoch), kPageSize, kPageSize);
@@ -2114,7 +2579,10 @@ private:
             return EBUSY;
         };
 
-        if (want_rw) my_owner_id_ = random_u64();
+        if (want_rw) my_owner_id_ = paxos_coord_ ? cfg_.host_id : random_u64();
+        if (paxos_won_epoch) {
+            if (int e = renew_claim_sync(paxos_won_epoch); e) return e;
+        }
         std::vector<LeaseOwner> fenced_owners;
         auto already_fenced = [&](uint64_t ep, uint64_t oid) {
             for (const auto& f : fenced_owners)
@@ -2174,7 +2642,7 @@ private:
                     // Fence known active/unfenced owners BEFORE creating our MDS
                     // epoch claim so a failed fence hook cannot revoke the live
                     // owner's claim authority.
-                    if (!cfg_.fence_cmd.empty()) {
+                    if (!paxos_coord_ && !cfg_.fence_cmd.empty()) {
                         for (const auto& u : pending_unfenced) {
                             if ((err = fence_owner(u.epoch, u.owner_id, prev_lease_epoch + 1, false)) != 0)
                                 return err;
@@ -2241,7 +2709,7 @@ private:
             // Fence any newly discovered owners (or contended claim) observed
             // after acquiring claim(target_epoch), without re-invoking the hook
             // for owners already fenced pre-claim.
-            if (needs_fence) {
+            if (needs_fence && !(paxos_coord_ && !cfg_.fence_cmd.empty())) {
                 if (!cfg_.fence_cmd.empty()) {
                     bool ran_post_fence = false;
                     for (const auto& u : pending_unfenced) {
@@ -2296,7 +2764,7 @@ private:
             // pending_unfenced owner list in LeaseBlock throughout the takeover
             // wait so a crash mid-wait or chained takeover never forgets an
             // unfenced prior owner or shortens its lease window.
-            const uint64_t eff_lease_ms = std::max<uint64_t>(cfg_.lease_ms, has_old ? old_lb.lease_ms : 0);
+            const uint64_t eff_lease_ms = std::max({cfg_.lease_ms, prev_paxos_lease_ms, has_old ? old_lb.lease_ms : uint64_t(0)});
             if ((err = write_lease_sync(my_epoch_, my_owner_id_, eff_lease_ms,
                                         min_journal_blks_, min_seqno_, pending_unfenced)) != 0) return err;
 
@@ -2310,7 +2778,7 @@ private:
                         (unsigned long long)(has_old ? old_lb.owner_id : 0),
                         pending_unfenced.size(), (unsigned long long)eff_lease_ms,
                         saw_contended_claim ? 1 : 0, (unsigned long long)wait_ms);
-                usleep((useconds_t)(wait_ms * 1000ULL));
+                sleep_monotonic_ms(wait_ms);
             }
 
             // Re-verify BOTH MDS claim authority and LeaseBlock before clearing
@@ -2509,6 +2977,7 @@ private:
                 if ((err = ensure_disk_root_dir(false)) != 0) return err;
                 queue_replayed_unzeroed();
                 std::vector<uint8_t> pl; put_u64(pl, my_epoch_); put_u64(pl, my_owner_id_);
+                if (paxos_won_epoch > 0) put_u64(pl, paxos_won_epoch);
                 if ((err = append_journal_mem(JOP_FENCE, pl)) != 0 || (err = flush_meta_sync(true)) != 0) return err;
             }
         }
@@ -2526,10 +2995,15 @@ private:
             if ((err = verify_claim_active_sync(my_epoch_)) != 0) return err;
         }
 
+        if (want_rw && (err = write_system_manifest_if_configured()) != 0) return err;
+        if (want_rw && paxos_coord_ && (err = check_owned_lease_sync(nullptr, true)) != 0)
+            return err;
+        mount_committed = true;
         mounted_ = true;
         data_alloc_size_atomic_.store(data_alloc_size_, std::memory_order_release);
         data_gen_.fetch_add(1, std::memory_order_release);
         mounted_atomic_.store(true, std::memory_order_release);
+        paxos_cv_.notify_all();
         fprintf(stderr, "[rawstor-pgfsd] mounted v3 (%zu workers, 2-object extent-FS) disk='%s' data=%lluMiB rw=%d epoch=%llu seqno=%llu inodes=%zu\n",
                 workers_.size(), disk_name_.c_str(), (unsigned long long)(data_alloc_size_ >> 20),
                 writable_ ? 1 : 0, (unsigned long long)my_epoch_, (unsigned long long)last_seqno_, inodes_.size());
@@ -3133,8 +3607,36 @@ private:
         }
     }
 
+    void detach_shm_client(ShmClient* sc) {
+        std::atomic<bool> done{false};
+        sc->worker->detach_client_async(sc, &done);
+        in_sync_slowpath_++;
+        while (!done.load(std::memory_order_acquire)) {
+            std::deque<MetaTask*> batch;
+            { std::lock_guard<std::mutex> lk(meta_q_mu_); batch.swap(meta_q_); }
+            std::deque<MetaTask*> keep;
+            for (MetaTask* t : batch) {
+                if (t->sc == sc || stop_) complete_meta_task(t, ECANCELED, -1);
+                else keep.push_back(t);
+            }
+            if (!keep.empty()) {
+                std::lock_guard<std::mutex> lk(meta_q_mu_);
+                while (!keep.empty()) {
+                    meta_q_.push_front(keep.back());
+                    keep.pop_back();
+                }
+            }
+            rawio_wait_timeout(queue_, 5);
+        }
+        in_sync_slowpath_--;
+    }
+
     void try_reap_conn(ClientConn* c) {
         if (!c->closed || c->read_armed || c->write_armed || c->handling || c->deferred) return;
+        if (in_sync_slowpath_ > 0) {
+            schedule_conn_read(c);
+            return;
+        }
         if (c->shm) {
             ShmClient* sc = c->shm; c->shm = nullptr;
             detach_shm_client_pumped(sc);
@@ -3341,6 +3843,9 @@ private:
                     uerr = flush_and_release_writable_mount("unmount");
                 }
                 close_storage_objects();
+                set_paxos_epoch_state(0, 0, false);
+                writable_ = false;
+                writable_atomic_.store(false, std::memory_order_release);
             }
             finish_conn(c, uerr, uerr ? -1 : 0); return;
         }
@@ -3458,6 +3963,7 @@ private:
 
     Config cfg_;
     OpStats stats_;
+    bool rawstor_inited_ = false;
     int listen_fd_ = -1, stop_efd_ = -1, meta_efd_ = -1;
     bool stop_ = false;
     RawIOQueue* queue_ = nullptr;
@@ -3499,6 +4005,16 @@ private:
 
     uint64_t my_epoch_ = 0, my_owner_id_ = 0;
     uint64_t min_journal_blks_ = 0, min_seqno_ = 0;
+    uint64_t observed_paxos_epoch_ = 0;
+    std::unique_ptr<pgfs::CasPaxosAcceptorServer> paxos_server_;
+    std::unique_ptr<pgfs::CasPaxosCoordinator> paxos_coord_;
+    std::thread paxos_renew_thr_;
+    std::mutex paxos_state_mu_;
+    std::condition_variable paxos_cv_;
+    uint64_t paxos_mount_gen_ = 0;
+    std::atomic<bool> paxos_stop_{false}, paxos_fenced_atomic_{false};
+    std::atomic<uint64_t> paxos_active_epoch_{0};
+    std::atomic<int64_t> paxos_lease_until_ms_{0};
     int64_t lease_valid_until_ms_ = 0, last_lease_check_ms_ = 0, lease_check_start_ms_ = 0, last_ro_refresh_ms_ = 0;
     bool lease_check_inflight_ = false;
     uint8_t lease_read_buf_[kPageSize] {};
@@ -3617,7 +4133,7 @@ int DataWorker::ensure_data_obj(uint64_t need_end) {
 int DataWorker::check_writable(bool check_lease) const {
     if (daemon_->is_fenced()) return EIO;
     if (!daemon_->is_writable()) return EROFS;
-    if (check_lease && daemon_->cfg().lease_ms != 0 && now_mono_ms() >= daemon_->lease_valid_until_ms())
+    if (check_lease && !daemon_->is_write_lease_valid(now_mono_ms()))
         return EIO;
     return 0;
 }
@@ -3743,6 +4259,12 @@ void DataWorker::start_shm_write_segs(ShmClient* sc, int fd, uint64_t ino_id, bo
         ctx->seg_cbs.push_back({ ctx, s.len });
         inflight_++;
         inflight_writes_++;
+        if (int e = check_writable(true); e) {
+            inflight_--;
+            inflight_writes_--;
+            ctx->part_done(e);
+            continue;
+        }
         if (int rc = rawstor_object_pwrite(data_obj_, sc->slot->data + s.buf_off, s.len, s.phys_off, do_sync, cb, &ctx->seg_cbs.back()); rc != 0) {
             inflight_--;
             inflight_writes_--;
@@ -4103,30 +4625,133 @@ int main(int argc, char** argv) {
 
     Config cfg;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--mds") == 0 && i + 1 < argc) cfg.mds_uri = argv[++i];
-        else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) cfg.sock_path = argv[++i];
-        else if (strcmp(argv[i], "--disk") == 0 && i + 1 < argc) cfg.default_disk = argv[++i];
-        else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) cfg.width = (unsigned int)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) cfg.workers = (unsigned int)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--data-init-mb") == 0 && i + 1 < argc) cfg.data_init_mb = (uint64_t)atoll(argv[++i]);
-        else if (strcmp(argv[i], "--lease-ms") == 0 && i + 1 < argc) cfg.lease_ms = (uint64_t)atoll(argv[++i]);
-        else if (strcmp(argv[i], "--spin-us") == 0 && i + 1 < argc) cfg.spin_us = (uint64_t)atoll(argv[++i]);
-        else if (strcmp(argv[i], "--reclaim-delay-ms") == 0 && i + 1 < argc) cfg.reclaim_delay_ms = (uint64_t)atoll(argv[++i]);
-        else if (strcmp(argv[i], "--fence-cmd") == 0 && i + 1 < argc) cfg.fence_cmd = argv[++i];
-        else if (strcmp(argv[i], "--allow-unsafe-timed-takeover") == 0) cfg.allow_unsafe_timed_takeover = true;
-        else if (strcmp(argv[i], "--tls") == 0) cfg.insecure = false;
-        else {
-            fprintf(stderr, "Usage: rawstor-pgfsd --mds mds://host:port --sock /path.sock [--disk pg1] [--width 1] [--workers 8] [--data-init-mb 512] [--lease-ms 1000] [--spin-us 40] [--reclaim-delay-ms 60000] [--fence-cmd /abs/path] [--allow-unsafe-timed-takeover]\n");
+        if (strcmp(argv[i], "--mds") == 0 && i + 1 < argc) {
+            cfg.mds_uri = argv[++i];
+            cfg.mds_explicit = true;
+        } else if (strcmp(argv[i], "--direct") == 0 && i + 1 < argc) {
+            cfg.direct_osts_csv = argv[++i];
+            cfg.direct_osts = split_csv(cfg.direct_osts_csv);
+            if (cfg.direct_osts.empty()) return 2;
+            cfg.mds_uri.clear();
+        } else if (strcmp(argv[i], "--ost-ids") == 0 && i + 1 < argc) {
+            cfg.direct_ost_ids = split_csv(argv[++i]);
+        } else if (strcmp(argv[i], "--write-manifest") == 0 && i + 1 < argc) {
+            cfg.write_manifest_path = argv[++i];
+        } else if (strcmp(argv[i], "--host-id") == 0 && i + 1 < argc) {
+            if (!parse_strict_u64(argv[++i], cfg.host_id) || cfg.host_id == 0) {
+                fprintf(stderr, "Invalid --host-id (must be positive integer)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--paxos-bind") == 0 && i + 1 < argc) {
+            cfg.paxos_bind = argv[++i];
+        } else if (strcmp(argv[i], "--paxos-peers") == 0 && i + 1 < argc) {
+            cfg.paxos_peers = split_csv(argv[++i]);
+            if (cfg.paxos_peers.empty()) return 2;
+        } else if (strcmp(argv[i], "--paxos-state") == 0 && i + 1 < argc) {
+            cfg.paxos_state_path = argv[++i];
+        } else if (strcmp(argv[i], "--paxos-ca") == 0 && i + 1 < argc) {
+            cfg.paxos_ca = argv[++i];
+        } else if (strcmp(argv[i], "--paxos-cert") == 0 && i + 1 < argc) {
+            cfg.paxos_cert = argv[++i];
+        } else if (strcmp(argv[i], "--paxos-key") == 0 && i + 1 < argc) {
+            cfg.paxos_key = argv[++i];
+        } else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
+            cfg.sock_path = argv[++i];
+        } else if (strcmp(argv[i], "--disk") == 0 && i + 1 < argc) {
+            cfg.default_disk = argv[++i];
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_strict_u64(argv[++i], v) || v == 0 || v > 255) {
+                fprintf(stderr, "Invalid --width\n");
+                return 2;
+            }
+            cfg.width = (unsigned int)v;
+        } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_strict_u64(argv[++i], v) || v == 0 || v > 64) {
+                fprintf(stderr, "Invalid --workers\n");
+                return 2;
+            }
+            cfg.workers = (unsigned int)v;
+        } else if (strcmp(argv[i], "--data-init-mb") == 0 && i + 1 < argc) {
+            if (!parse_strict_u64(argv[++i], cfg.data_init_mb) || cfg.data_init_mb == 0) {
+                fprintf(stderr, "Invalid --data-init-mb\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--lease-ms") == 0 && i + 1 < argc) {
+            if (!parse_strict_u64(argv[++i], cfg.lease_ms)) {
+                fprintf(stderr, "Invalid --lease-ms\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--spin-us") == 0 && i + 1 < argc) {
+            if (!parse_strict_u64(argv[++i], cfg.spin_us)) {
+                fprintf(stderr, "Invalid --spin-us\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--reclaim-delay-ms") == 0 && i + 1 < argc) {
+            if (!parse_strict_u64(argv[++i], cfg.reclaim_delay_ms)) return 2;
+        } else if (strcmp(argv[i], "--fence-cmd") == 0 && i + 1 < argc) {
+            cfg.fence_cmd = argv[++i];
+        } else if (strcmp(argv[i], "--allow-unsafe-timed-takeover") == 0) {
+            cfg.allow_unsafe_timed_takeover = true;
+        } else if (strcmp(argv[i], "--tls") == 0) {
+            cfg.insecure = false;
+        } else {
+            fprintf(stderr, "Usage: rawstor-pgfsd (--mds mds://... | --direct ost://...) --sock /path.sock [--ost-ids id1,...] [--write-manifest file] [--host-id N --paxos-bind h:p --paxos-peers h1:p1,... --paxos-state file] [--paxos-ca file --paxos-cert file --paxos-key file] [--fence-cmd /abs/path] [--disk pg1] [--width 1] [--workers 8] [--data-init-mb 512] [--lease-ms 1000] [--spin-us 40]\n");
             return 2;
         }
     }
-    if (cfg.lease_ms < 200) {
-        fprintf(stderr, "Invalid --lease-ms %llu: must be >= 200 ms\n", (unsigned long long)cfg.lease_ms);
+    if (cfg.lease_ms < 200 || cfg.lease_ms > 3600000) {
+        fprintf(stderr, "Invalid --lease-ms %llu: must be 200..3600000 ms\n", (unsigned long long)cfg.lease_ms);
         return 2;
     }
     if (!cfg.fence_cmd.empty() && cfg.fence_cmd[0] != '/') {
         fprintf(stderr, "Invalid --fence-cmd '%s': must be an absolute executable path\n", cfg.fence_cmd.c_str());
         return 2;
+    }
+
+    if (cfg.mds_explicit && !cfg.direct_osts.empty()) {
+        fprintf(stderr, "--mds and --direct are mutually exclusive\n");
+        return 2;
+    }
+    if (!cfg.paxos_peers.empty() && !cfg.mds_explicit && cfg.direct_osts.empty()) {
+        cfg.mds_uri.clear();
+    }
+    if (cfg.data_init_mb > ((UINT64_MAX - kDataChunkSize) >> 20) ||
+        cfg.sock_path.size() >= sizeof(sockaddr_un::sun_path)) return 2;
+    if (cfg.direct_osts.size() > 255) {
+        fprintf(stderr, "--direct accepts at most 255 OSTs\n");
+        return 2;
+    }
+    if (!cfg.write_manifest_path.empty() && !cfg.direct_osts.empty() &&
+        cfg.direct_ost_ids.size() != cfg.direct_osts.size()) {
+        fprintf(stderr, "--write-manifest requires --ost-ids count (%zu) == --direct count (%zu)\n",
+                cfg.direct_ost_ids.size(), cfg.direct_osts.size());
+        return 2;
+    }
+    if (!cfg.paxos_peers.empty()) {
+        std::unordered_set<std::string> seen;
+        for (const auto& p : cfg.paxos_peers) {
+            std::string host;
+            uint16_t port;
+            if (!pgfs::detail::parse_host_port(p, host, port)) return 2;
+            if (!seen.insert(p).second) {
+                fprintf(stderr, "Duplicate entry in --paxos-peers: %s\n", p.c_str());
+                return 2;
+            }
+        }
+    }
+    if (!cfg.direct_osts.empty() || !cfg.paxos_peers.empty() || !cfg.paxos_bind.empty() ||
+        !cfg.paxos_state_path.empty() || !cfg.paxos_ca.empty() || !cfg.paxos_cert.empty() ||
+        !cfg.paxos_key.empty()) {
+        if (!cfg.host_id || cfg.host_id > cfg.paxos_peers.size() ||
+            cfg.paxos_peers[cfg.host_id - 1] != cfg.paxos_bind ||
+            cfg.paxos_state_path.empty() || cfg.paxos_ca.empty() ||
+            cfg.paxos_cert.empty() || cfg.paxos_key.empty()) {
+            fprintf(stderr, "CASPaxos requires ordered peers, matching --host-id and --paxos-bind, "
+                            "--paxos-state, --paxos-ca, --paxos-cert, --paxos-key\n");
+            return 2;
+        }
     }
 
     unlink(cfg.sock_path.c_str());
@@ -4149,8 +4774,11 @@ int main(int argc, char** argv) {
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
 
-    fprintf(stderr, "[rawstor-pgfsd] v3 listening on %s (mds=%s width=%u workers=%u data_init=%lluMiB lease=%llums spin=%lluus)\n",
-            cfg.sock_path.c_str(), cfg.mds_uri.c_str(), cfg.width, cfg.workers,
+    fprintf(stderr, "[rawstor-pgfsd] v3 listening on %s (%s=%s width=%u workers=%u data_init=%lluMiB lease=%llums spin=%lluus)\n",
+            cfg.sock_path.c_str(),
+            cfg.direct_osts.empty() ? "mds" : "direct",
+            cfg.direct_osts.empty() ? cfg.mds_uri.c_str() : cfg.direct_osts_csv.c_str(),
+            cfg.width, cfg.workers,
             (unsigned long long)cfg.data_init_mb, (unsigned long long)cfg.lease_ms, (unsigned long long)cfg.spin_us);
 
     daemon.run_loop();
