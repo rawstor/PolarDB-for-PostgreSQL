@@ -3610,10 +3610,11 @@ XLogFileInitInternal(XLogSegNo logsegno, TimeLineID logtli,
 #ifdef __linux__
 
 	/*
-	 * POLAR: use FALLOC_FL_NO_HIDE_STALE on PFS to optimize appending writes.
+	 * POLAR: use FALLOC_FL_NO_HIDE_STALE on PFS/RawStor to optimize appending writes.
 	 */
 	if (polar_enable_fallocate_no_hide_stale &&
-		polar_vfs_type(fd) == POLAR_VFS_PFS &&
+		(polar_vfs_type(fd) == POLAR_VFS_PFS ||
+		 polar_vfs_type(fd) == POLAR_VFS_RAWSTOR) &&
 		polar_fallocate(fd, FALLOC_FL_NO_HIDE_STALE, 0, (off_t) wal_segment_size) != 0)
 	{
 		save_errno = errno;
@@ -9727,8 +9728,9 @@ issue_xlog_fsync(int fd, XLogSegNo segno, TimeLineID tli)
 	/* POLAR: use fsync to make sure data flush to disk */
 	if (polar_enable_shared_storage_mode)
 	{
-		(void) polar_fsync(fd);
-		goto fsync_end;
+		if (polar_fsync(fd) != 0)
+			msg = _("could not fsync file \"%s\": %m");
+		goto check_fsync;
 	}
 
 	switch (wal_sync_method)
@@ -9759,6 +9761,7 @@ issue_xlog_fsync(int fd, XLogSegNo segno, TimeLineID tli)
 			break;
 	}
 
+check_fsync:
 	/* PANIC if failed to fsync */
 	if (msg)
 	{
@@ -9771,8 +9774,6 @@ issue_xlog_fsync(int fd, XLogSegNo segno, TimeLineID tli)
 				(errcode_for_file_access(),
 				 errmsg(msg, xlogfname)));
 	}
-
-fsync_end:
 
 	pgstat_report_wait_end();
 

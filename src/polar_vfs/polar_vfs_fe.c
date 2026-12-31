@@ -25,6 +25,7 @@
 
 #include "polar_vfs/polar_vfs_fe.h"
 #include "polar_vfs/polar_vfs_interface.h"
+#include "polar_vfs/polar_rawstor.h"
 
 #define LOCAL_IO_INDEX 0
 #define PFS_IO_INDEX 1
@@ -708,6 +709,7 @@ polar_vfs_init_simple_fe(char *pgconfig, char *pg_datadir, int flag)
 	{
 		polar_storage_cluster_name = polar_get_config_string("polar_storage_cluster_name", pgconfig);
 		polar_disk_name = polar_get_config_string("polar_disk_name", pgconfig);
+		polar_rawstor_socket = polar_get_config_string("polar_vfs.rawstor_socket", pgconfig);
 		polar_hostid = polar_get_config_int("polar_hostid", pgconfig);
 		polar_vfs_init_fe(true, polar_datadir, polar_storage_cluster_name, polar_disk_name, flag);
 	}
@@ -736,6 +738,11 @@ polar_vfs_destroy_simple_fe(void)
 	{
 		pg_free(polar_storage_cluster_name);
 		polar_storage_cluster_name = NULL;
+	}
+	if (polar_rawstor_socket != NULL)
+	{
+		pg_free(polar_rawstor_socket);
+		polar_rawstor_socket = NULL;
 	}
 }
 

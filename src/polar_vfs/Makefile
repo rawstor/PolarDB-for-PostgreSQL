@@ -25,7 +25,7 @@ LDFLAGS_SL += $(filter -lm, $(LIBS))
 
 SHLIB_LINK = $(libpq) $(polar_libpfsd)
 
-OBJS_COMMON = polar_bufferio.o polar_directio.o polar_pfsd.o polar_vfs_interface.o
+OBJS_COMMON = polar_bufferio.o polar_directio.o polar_pfsd.o polar_rawstor.o polar_vfs_interface.o
 
 OBJS_FE = $(OBJS_COMMON) polar_vfs_fe.o
 # foo_srv.o and foo.o are both built from foo.c, but only foo.o has -DFRONTEND

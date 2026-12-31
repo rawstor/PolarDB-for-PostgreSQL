@@ -124,6 +124,17 @@ _PG_init(void)
 							 NULL,
 							 NULL);
 
+	DefineCustomStringVariable("polar_vfs.rawstor_socket",
+							   "rawstor-pgfsd unix socket path",
+							   NULL,
+							   &polar_rawstor_socket,
+							   NULL,
+							   PGC_POSTMASTER,
+							   0,
+							   NULL,
+							   NULL,
+							   NULL);
+
 	EmitWarningsOnPlaceholders("polar_vfs");
 	elog(LOG, "polar_vfs loaded in postmaster %d", (int) getpid());
 
@@ -347,7 +358,7 @@ polar_vfs_file_handle_node_type(const char *path, vfs_vfd *vfdp, polar_vfs_ops o
 					elog(PANIC, "replica counld not write in shared storage by dio");
 #endif
 			}
-			else if (vfdp->kind == POLAR_VFS_PFS)
+			else if (vfdp->kind == POLAR_VFS_PFS || vfdp->kind == POLAR_VFS_RAWSTOR)
 			{
 #ifndef FRONTEND
 				if (polar_is_replica() && !polar_vfs_is_writable())
@@ -382,7 +393,7 @@ polar_vfs_io_handle_node_type(vfs_vfd *vfdp, ssize_t ret, polar_vfs_ops ops)
 					elog(PANIC, "replica counld not write in shared storage by dio");
 #endif
 			}
-			else if (vfdp->kind == POLAR_VFS_PFS)
+			else if (vfdp->kind == POLAR_VFS_PFS || vfdp->kind == POLAR_VFS_RAWSTOR)
 			{
 #ifndef FRONTEND
 				if (polar_is_replica() && !polar_vfs_is_writable())

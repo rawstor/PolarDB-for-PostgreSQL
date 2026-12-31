@@ -39,6 +39,7 @@
 #define POLAR_VFS_PROTOCOL_LOCAL_BIO	"file://"
 #define POLAR_VFS_PROTOCOL_PFS			"pfsd://"
 #define POLAR_VFS_PROTOCOL_LOCAL_DIO	"file-dio://"
+#define POLAR_VFS_PROTOCOL_RAWSTOR		"rawstor://"
 
 #define POLAR_VFS_UNKNOWN		0x00000
 #define POLAR_VFS_RD			0x10000
@@ -68,6 +69,7 @@ typedef enum PolarVFSKind
 	POLAR_VFS_LOCAL_BIO = 0,
 	POLAR_VFS_PFS,
 	POLAR_VFS_LOCAL_DIO,
+	POLAR_VFS_RAWSTOR,
 	/* NB: Define the size here for future maintenance */
 	POLAR_VFS_KIND_SIZE
 } PolarVFSKind;

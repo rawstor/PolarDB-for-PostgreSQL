@@ -364,10 +364,11 @@ polar_fullpage_file_init(polar_fullpage_ctl_t ctl, uint64 fullpage_no)
 #ifdef __linux__
 
 	/*
-	 * POLAR: use FALLOC_FL_NO_HIDE_STALE on PFS to optimize appending writes.
+	 * POLAR: use FALLOC_FL_NO_HIDE_STALE on PFS/RawStor to optimize appending writes.
 	 */
 	if (polar_enable_fallocate_no_hide_stale &&
-		polar_vfs_type(fd) == POLAR_VFS_PFS &&
+		(polar_vfs_type(fd) == POLAR_VFS_PFS ||
+		 polar_vfs_type(fd) == POLAR_VFS_RAWSTOR) &&
 		polar_fallocate(fd, FALLOC_FL_NO_HIDE_STALE, 0, FULLPAGE_SEGMENT_SIZE) != 0)
 	{
 		int			save_errno = errno;

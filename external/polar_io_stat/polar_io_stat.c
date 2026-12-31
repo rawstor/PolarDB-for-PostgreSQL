@@ -175,6 +175,7 @@ polar_io_stat_shmem_startup(void)
 			polar_kind_to_location[i] = -1;
 		polar_io_location_register(POLAR_VFS_LOCAL_BIO, POLAR_IO_LOCAL);
 		polar_io_location_register(POLAR_VFS_PFS, POLAR_IO_SHARED);
+		polar_io_location_register(POLAR_VFS_RAWSTOR, POLAR_IO_SHARED);
 		polar_io_location_register(POLAR_VFS_LOCAL_DIO, POLAR_IO_SHARED);
 	}
 

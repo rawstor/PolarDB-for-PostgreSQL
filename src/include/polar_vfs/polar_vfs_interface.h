@@ -43,6 +43,7 @@
 #include "polar_vfs/polar_bufferio.h"
 #include "polar_vfs/polar_directio.h"
 #include "polar_vfs/polar_pfsd.h"
+#include "polar_vfs/polar_rawstor.h"
 
 #define MIN_VFS_FD_DIR_SIZE 10
 #define VFD_CLOSED (-1)
