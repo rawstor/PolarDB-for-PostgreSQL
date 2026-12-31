@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
     int argi = 1;
     if (argi + 1 < argc && strcmp(argv[argi], "-s") == 0) { sock = argv[argi + 1]; argi += 2; }
     if (argi >= argc) {
-        fprintf(stderr, "Usage: rawstor-pgfs-cli [-s sock] <ping|mount|mkdir|stat|ls|cp-in|rm> ...\n");
+        fprintf(stderr, "Usage: rawstor-pgfs-cli [-s sock] <ping|mount|remount|mkdir|stat|ls|cp-in|rm> ...\n");
         return 2;
     }
     std::string cmd = argv[argi++];
@@ -223,9 +223,48 @@ int main(int argc, char** argv) {
     }
     if (cmd == "mount") {
         std::string disk = (argi < argc) ? argv[argi++] : "pg1";
-        int flags = (argi < argc && strcmp(argv[argi], "ro") == 0) ? PGFS_MNT_RD : PGFS_MNT_RDWR;
+        int flags = PGFS_MNT_RDWR;
+        if (argi < argc) {
+            if (strcmp(argv[argi], "ro") == 0) flags = PGFS_MNT_RD;
+            else if (strcmp(argv[argi], "rw") == 0) flags = PGFS_MNT_RDWR;
+            else {
+                fprintf(stderr, "Unknown mount flag: %s\n", argv[argi]);
+                return 2;
+            }
+        }
         bool ok = rpc(sfd, PGFS_OP_MOUNT, -1, flags, 0, 0, disk, "", nullptr, 0, resp, out);
         return (!ok || resp.err) ? fail("mount", ok) : 0;
+    }
+    if (cmd == "remount") {
+        std::string disk = (argi < argc) ? argv[argi++] : "pg1";
+        int mode = PGFS_MNT_RDWR;
+        bool mode_set = false;
+        bool force = false;
+        for (; argi < argc; ++argi) {
+            if (strcmp(argv[argi], "ro") == 0) {
+                if (mode_set && mode != PGFS_MNT_RD) {
+                    fprintf(stderr, "Conflicting remount flags: ro and rw\n");
+                    return 2;
+                }
+                mode = PGFS_MNT_RD;
+                mode_set = true;
+            } else if (strcmp(argv[argi], "rw") == 0) {
+                if (mode_set && mode != PGFS_MNT_RDWR) {
+                    fprintf(stderr, "Conflicting remount flags: ro and rw\n");
+                    return 2;
+                }
+                mode = PGFS_MNT_RDWR;
+                mode_set = true;
+            } else if (strcmp(argv[argi], "force") == 0) {
+                force = true;
+            } else {
+                fprintf(stderr, "Unknown remount flag: %s\n", argv[argi]);
+                return 2;
+            }
+        }
+        int flags = mode | (force ? PGFS_MNT_PAXOS_BYFORCE : 0);
+        bool ok = rpc(sfd, PGFS_OP_REMOUNT, -1, flags, 0, 0, disk, "", nullptr, 0, resp, out);
+        return (!ok || resp.err) ? fail("remount", ok) : 0;
     }
     if (cmd == "mkdir" && argi < argc) {
         bool ok = rpc(sfd, PGFS_OP_MKDIR, -1, 0700, 0, 0, argv[argi], "", nullptr, 0, resp, out);
